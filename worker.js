@@ -1,0 +1,1485 @@
+// Cloudflare Worker: cefar-api
+// API do CefarCloud Drive + Painel Admin + Plataforma Desenvolvedor (Banco, Auth, Storage, SQL, API REST)
+// Zero dependências Node — compatível direto com GitHub / Cloudflare Workers
+
+const CORS_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, x-telegram-init-data, range",
+  "Access-Control-Expose-Headers": "Content-Range, Accept-Ranges, Content-Length",
+  "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
+};
+
+const MIN_PROJECT_BYTES = 10 * 1024 * 1024 * 1024; // 10 GB
+const DEFAULT_DEV_QUOTA_BYTES = 500 * 1024 * 1024 * 1024; // 500 GB
+
+const globalSearchFailures = new Map();
+const tgFilePathCache = new Map();
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { ...CORS_HEADERS, "Content-Type": "application/json; charset=utf-8" },
+  });
+}
+
+function sbHeaders(env, extra = {}) {
+  const key = env.SUPABASE_SECRET_KEY || "";
+  const h = {
+    apikey: key,
+    "Content-Type": "application/json",
+    Accept: "application/json",
+    ...extra,
+  };
+  if (!key.startsWith("sb_")) {
+    h["Authorization"] = `Bearer ${key}`;
+  }
+  return h;
+}
+
+async function sbFetch(env, path, init = {}) {
+  const base = (env.SUPABASE_URL || "").replace(/\/+$/, "");
+  const res = await fetch(`${base}/rest/v1/${path}`, {
+    ...init,
+    headers: sbHeaders(env, init.headers || {}),
+  });
+  const text = await res.text();
+  let parsed = null;
+  if (text) {
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = text;
+    }
+  }
+  if (!res.ok) {
+    throw new Error(parsed?.message || `Supabase HTTP ${res.status}`);
+  }
+  return parsed;
+}
+
+async function sbRpc(env, fn, params = {}) {
+  return sbFetch(env, `rpc/${fn}`, { method: "POST", body: JSON.stringify(params) });
+}
+
+async function tgCall(env, method, body) {
+  const res = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json();
+  if (!data.ok) {
+    throw new Error(data.description || `Telegram ${data.error_code}`);
+  }
+  return data.result;
+}
+
+async function getCachedTgFilePath(env, tgFileId) {
+  const now = Date.now();
+  const cached = tgFilePathCache.get(tgFileId);
+  if (cached && cached.exp > now) return cached.path;
+  const fInfo = await tgCall(env, "getFile", { file_id: tgFileId });
+  tgFilePathCache.set(tgFileId, { path: fInfo.file_path, exp: now + 45 * 60 * 1000 });
+  if (tgFilePathCache.size > 500) {
+    const firstKey = tgFilePathCache.keys().next().value;
+    if (firstKey) tgFilePathCache.delete(firstKey);
+  }
+  return fInfo.file_path;
+}
+
+async function hmacSha256Bytes(keyBytes, msg) {
+  const cryptoKey = await crypto.subtle.importKey("raw", keyBytes, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sig = await crypto.subtle.sign("HMAC", cryptoKey, new TextEncoder().encode(msg));
+  return new Uint8Array(sig);
+}
+
+function toHex(bytes) {
+  return Array.from(bytes)
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function randToken(prefix, len = 28) {
+  const chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+  const arr = new Uint8Array(len);
+  crypto.getRandomValues(arr);
+  let out = prefix;
+  for (let i = 0; i < len; i++) out += chars[arr[i] % chars.length];
+  return out;
+}
+
+async function sha256Hex(str) {
+  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(String(str || "")));
+  return toHex(new Uint8Array(buf));
+}
+
+async function constantTimeEqual(a, b) {
+  const ha = await sha256Hex(a);
+  const hb = await sha256Hex(b);
+  let diff = 0;
+  for (let i = 0; i < ha.length; i++) diff |= ha.charCodeAt(i) ^ hb.charCodeAt(i);
+  return diff === 0;
+}
+
+async function hashUserPassword(password, salt) {
+  const s = salt || randToken("", 12);
+  const h = await sha256Hex(`${s}:${password}`);
+  return `sha256$${s}$${h}`;
+}
+
+async function verifyUserPassword(password, stored) {
+  const parts = String(stored || "").split("$");
+  if (parts.length !== 3 || parts[0] !== "sha256") return false;
+  const expected = await hashUserPassword(password, parts[1]);
+  return constantTimeEqual(expected, stored);
+}
+
+async function signDevJwt(env, payload) {
+  const header = btoa(JSON.stringify({ alg: "HS256", typ: "JWT" })).replaceAll("=", "");
+  const body = btoa(JSON.stringify(payload)).replaceAll("=", "");
+  const sig = toHex(await hmacSha256Bytes(new TextEncoder().encode(env.BOT_TOKEN || "cefar"), `${header}.${body}`));
+  return `${header}.${body}.${sig}`;
+}
+
+async function verifyDevJwt(env, token) {
+  const parts = String(token || "").split(".");
+  if (parts.length !== 3) return null;
+  const expected = toHex(await hmacSha256Bytes(new TextEncoder().encode(env.BOT_TOKEN || "cefar"), `${parts[0]}.${parts[1]}`));
+  if (expected !== parts[2]) return null;
+  try {
+    const pad = parts[1].length % 4 === 0 ? "" : "=".repeat(4 - (parts[1].length % 4));
+    const payload = JSON.parse(atob(parts[1] + pad));
+    if (payload.exp && Date.now() / 1000 > payload.exp) return null;
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
+async function verifyTelegramInitData(env, initData) {
+  if (!initData || !env.BOT_TOKEN) return null;
+  const params = new URLSearchParams(initData);
+  const hash = params.get("hash");
+  if (!hash) return null;
+  params.delete("hash");
+
+  const pairs = [];
+  for (const [k, v] of Array.from(params.entries()).sort(([a], [b]) => a.localeCompare(b))) {
+    pairs.push(`${k}=${v}`);
+  }
+  const dataCheckString = pairs.join("\n");
+
+  const secretKey = await hmacSha256Bytes(new TextEncoder().encode("WebAppData"), env.BOT_TOKEN);
+  const calc = toHex(await hmacSha256Bytes(secretKey, dataCheckString));
+  if (calc !== hash.toLowerCase()) return null;
+
+  const authDate = Number(params.get("auth_date") ?? "0");
+  if (authDate > 0 && Math.floor(Date.now() / 1000) - authDate > 86400) {
+    return null;
+  }
+  const userJson = params.get("user");
+  if (!userJson) return null;
+  const u = JSON.parse(userJson);
+  return { id: Number(u.id), username: u.username };
+}
+
+function generateFileCode() {
+  const alpha = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+  let out = "CF-";
+  const arr = new Uint8Array(6);
+  crypto.getRandomValues(arr);
+  for (let i = 0; i < 6; i++) out += alpha[arr[i] % alpha.length];
+  return out;
+}
+
+function sanitizeIdent(raw) {
+  return String(raw || "").trim().toLowerCase().replace(/[^a-z0-9_]/g, "").slice(0, 40);
+}
+
+function sanitizeFolder(raw) {
+  return raw.trim().toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 30);
+}
+
+async function audit(env, adminId, action, target, details = {}) {
+  await sbFetch(env, "admin_audit", {
+    method: "POST",
+    headers: { Prefer: "return=minimal" },
+    body: JSON.stringify({ admin_id: adminId, action, target: target ?? null, details }),
+  }).catch(() => {});
+}
+
+async function deleteFileEverywhere(env, fileRow, adminId, banHash = false, banReason) {
+  const chunks = await sbFetch(env, `file_chunks?file_id=eq.${fileRow.id}`);
+  const groupIds = new Set();
+  const chunkIds = [];
+  for (const c of chunks) {
+    groupIds.add(c.group_id);
+    chunkIds.push(c.id);
+  }
+  let replicas = [];
+  if (chunkIds.length > 0) {
+    replicas = await sbFetch(env, `chunk_replicas?chunk_id=in.(${chunkIds.join(",")})`);
+    for (const r of replicas) groupIds.add(r.group_id);
+  }
+  const groupChatMap = new Map();
+  if (groupIds.size > 0) {
+    const groups = await sbFetch(env, `storage_groups?id=in.(${Array.from(groupIds).join(",")})&select=id,chat_id`);
+    for (const g of groups) groupChatMap.set(g.id, g.chat_id);
+  }
+  for (const r of replicas) {
+    const cid = groupChatMap.get(r.group_id);
+    if (cid) await tgCall(env, "deleteMessage", { chat_id: cid, message_id: r.message_id }).catch(() => {});
+  }
+  for (const c of chunks) {
+    const cid = groupChatMap.get(c.group_id);
+    if (cid) await tgCall(env, "deleteMessage", { chat_id: cid, message_id: c.message_id }).catch(() => {});
+  }
+  if (chunkIds.length > 0) {
+    await sbFetch(env, `file_chunks?file_id=eq.${fileRow.id}`, { method: "DELETE" });
+  }
+  if (banHash) {
+    for (const h of [fileRow.fingerprint, fileRow.sha256].filter(Boolean)) {
+      await sbFetch(env, "banned_hashes?on_conflict=hash", {
+        method: "POST",
+        headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
+        body: JSON.stringify({ hash: h, reason: banReason || "Removido por moderação", created_by: adminId ?? null }),
+      });
+    }
+  }
+  if (fileRow.status !== "deleted") {
+    await sbFetch(env, `files?id=eq.${fileRow.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ status: "deleted", deleted_at: new Date().toISOString() }),
+    });
+    if (Number(fileRow.size_bytes) > 0) {
+      await sbRpc(env, "release_quota", { p_user: fileRow.user_id, p_bytes: Number(fileRow.size_bytes) });
+    }
+  }
+}
+
+// ---------------------------------------------------------------------
+// Executor SQL seguro para tabelas virtuais do projeto (dev_tables + dev_rows)
+// ---------------------------------------------------------------------
+function parseSqlVal(raw) {
+  const s = raw.trim();
+  if (/^null$/i.test(s)) return null;
+  if (/^true$/i.test(s)) return true;
+  if (/^false$/i.test(s)) return false;
+  if (/^now\(\)$/i.test(s)) return new Date().toISOString();
+  if (/^'.*'$/.test(s) || /^".*"$/.test(s)) return s.slice(1, -1).replace(/''/g, "'");
+  if (/^-?\d+(\.\d+)?$/.test(s)) return Number(s);
+  return s;
+}
+
+function splitSqlArgs(str) {
+  const out = [];
+  let cur = "";
+  let quote = null;
+  let depth = 0;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (quote) {
+      cur += ch;
+      if (ch === quote && str[i + 1] !== quote) quote = null;
+      else if (ch === quote && str[i + 1] === quote) {
+        cur += str[++i];
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') quote = ch;
+    else if (ch === "(") depth++;
+    else if (ch === ")") depth--;
+    else if (ch === "," && depth === 0) {
+      out.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) out.push(cur.trim());
+  return out;
+}
+
+function matchWhereClause(rowObj, whereStr) {
+  if (!whereStr) return true;
+  const parts = whereStr.split(/\s+AND\s+/i);
+  for (const part of parts) {
+    const m = part.trim().match(/^([a-zA-Z0-9_]+)\s*(=|!=|<>|>|<|>=|<=|ILIKE|LIKE)\s*(.+)$/i);
+    if (!m) continue;
+    const col = m[1];
+    const op = m[2].toUpperCase();
+    const expected = parseSqlVal(m[3]);
+    const actual = rowObj[col];
+    if (op === "=") {
+      if (String(actual) !== String(expected)) return false;
+    } else if (op === "!=" || op === "<>") {
+      if (String(actual) === String(expected)) return false;
+    } else if (op === ">") {
+      if (!(Number(actual) > Number(expected))) return false;
+    } else if (op === "<") {
+      if (!(Number(actual) < Number(expected))) return false;
+    } else if (op === ">=") {
+      if (!(Number(actual) >= Number(expected))) return false;
+    } else if (op === "<=") {
+      if (!(Number(actual) <= Number(expected))) return false;
+    } else if (op === "ILIKE" || op === "LIKE") {
+      const needle = String(expected || "").replace(/%/g, "").toLowerCase();
+      if (!String(actual || "").toLowerCase().includes(needle)) return false;
+    }
+  }
+  return true;
+}
+
+async function runProjectSql(env, project, sqlText) {
+  const stmts = String(sqlText || "")
+    .split(";")
+    .map((s) => s.replace(/--.*$/gm, "").trim())
+    .filter(Boolean);
+  if (!stmts.length) throw new Error("Digite pelo menos um comando SQL.");
+
+  let lastResult = { message: "Executado.", rows: [], columns: [] };
+  for (const stmt of stmts) {
+    // SHOW TABLES
+    if (/^SHOW\s+TABLES$/i.test(stmt)) {
+      const tbls = await sbFetch(env, `dev_tables?project_id=eq.${project.id}&order=name.asc`);
+      lastResult = {
+        message: `${tbls.length} tabela(s) encontrada(s).`,
+        columns: ["name", "columns_count", "created_at"],
+        rows: tbls.map((t) => ({ name: t.name, columns_count: (t.columns || []).length, created_at: t.created_at })),
+      };
+      continue;
+    }
+
+    // CREATE TABLE [IF NOT EXISTS] nome (col tipo, ...)
+    const createM = stmt.match(/^CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:public\.)?([a-zA-Z0-9_]+)\s*\(([\s\S]+)\)$/i);
+    if (createM) {
+      const tName = sanitizeIdent(createM[1]);
+      if (!tName) throw new Error("Nome de tabela inválido.");
+      const colDefs = splitSqlArgs(createM[2]);
+      const cols = [];
+      for (const def of colDefs) {
+        if (/^(PRIMARY\s+KEY|CONSTRAINT|UNIQUE|FOREIGN\s+KEY)/i.test(def)) continue;
+        const tok = def.trim().split(/\s+/);
+        const cname = sanitizeIdent(tok[0]);
+        const ctype = (tok[1] || "text").toLowerCase();
+        if (cname) cols.push({ name: cname, type: ctype, nullable: !/NOT\s+NULL/i.test(def) });
+      }
+      const existing = await sbFetch(env, `dev_tables?project_id=eq.${project.id}&name=eq.${tName}&limit=1`);
+      if (existing.length) {
+        if (/IF\s+NOT\s+EXISTS/i.test(stmt)) {
+          lastResult = { message: `Tabela '${tName}' já existe.`, rows: [], columns: [] };
+          continue;
+        }
+        throw new Error(`Tabela '${tName}' já existe.`);
+      }
+      await sbFetch(env, "dev_tables", {
+        method: "POST",
+        body: JSON.stringify({ project_id: project.id, name: tName, columns: cols }),
+      });
+      lastResult = { message: `Tabela '${tName}' criada com ${cols.length} coluna(s).`, rows: [], columns: [] };
+      continue;
+    }
+
+    // DROP TABLE [IF EXISTS] nome
+    const dropM = stmt.match(/^DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:public\.)?([a-zA-Z0-9_]+)$/i);
+    if (dropM) {
+      const tName = sanitizeIdent(dropM[1]);
+      await sbFetch(env, `dev_tables?project_id=eq.${project.id}&name=eq.${tName}`, { method: "DELETE" });
+      lastResult = { message: `Tabela '${tName}' removida.`, rows: [], columns: [] };
+      continue;
+    }
+
+    // INSERT INTO nome (c1, c2) VALUES (v1, v2)
+    const insM = stmt.match(/^INSERT\s+INTO\s+(?:public\.)?([a-zA-Z0-9_]+)\s*\(([^)]+)\)\s*VALUES\s*\(([\s\S]+)\)$/i);
+    if (insM) {
+      const tName = sanitizeIdent(insM[1]);
+      const tbl = (await sbFetch(env, `dev_tables?project_id=eq.${project.id}&name=eq.${tName}&limit=1`))[0];
+      if (!tbl) throw new Error(`Tabela '${tName}' não existe.`);
+      const colNames = splitSqlArgs(insM[2]).map(sanitizeIdent);
+      const vals = splitSqlArgs(insM[3]).map(parseSqlVal);
+      const dataObj = {};
+      colNames.forEach((c, idx) => {
+        if (c) dataObj[c] = vals[idx] ?? null;
+      });
+      const inserted = await sbFetch(env, "dev_rows", {
+        method: "POST",
+        headers: { Prefer: "return=representation" },
+        body: JSON.stringify({ table_id: tbl.id, data: dataObj }),
+      });
+      const flat = { id: inserted[0].id, ...inserted[0].data, created_at: inserted[0].created_at };
+      lastResult = { message: `1 linha inserida em '${tName}'.`, columns: Object.keys(flat), rows: [flat] };
+      continue;
+    }
+
+    // SELECT cols FROM nome [WHERE ...] [ORDER BY ...] [LIMIT n]
+    const selM = stmt.match(
+      /^SELECT\s+([\s\S]+?)\s+FROM\s+(?:public\.)?([a-zA-Z0-9_]+)(?:\s+WHERE\s+([\s\S]+?))?(?:\s+ORDER\s+BY\s+([a-zA-Z0-9_]+)(?:\s+(ASC|DESC))?)?(?:\s+LIMIT\s+(\d+))?$/i,
+    );
+    if (selM) {
+      const projCols = selM[1].trim();
+      const tName = sanitizeIdent(selM[2]);
+      const whereStr = selM[3]?.trim() || "";
+      const orderCol = selM[4]?.trim() || "";
+      const orderDir = (selM[5] || "ASC").toUpperCase();
+      const limitN = selM[6] ? Math.min(200, Number(selM[6])) : 100;
+
+      const tbl = (await sbFetch(env, `dev_tables?project_id=eq.${project.id}&name=eq.${tName}&limit=1`))[0];
+      if (!tbl) throw new Error(`Tabela '${tName}' não existe.`);
+      const rawRows = await sbFetch(env, `dev_rows?table_id=eq.${tbl.id}&order=id.desc&limit=500`);
+      let rows = rawRows.map((r) => ({ id: r.id, ...r.data, created_at: r.created_at })).filter((r) => matchWhereClause(r, whereStr));
+      if (orderCol) {
+        rows.sort((a, b) => {
+          const av = a[orderCol];
+          const bv = b[orderCol];
+          if (av === bv) return 0;
+          const cmp = av > bv ? 1 : -1;
+          return orderDir === "DESC" ? -cmp : cmp;
+        });
+      }
+      rows = rows.slice(0, limitN);
+      if (projCols !== "*") {
+        const want = splitSqlArgs(projCols).map((c) => c.trim());
+        rows = rows.map((r) => {
+          const o = {};
+          for (const c of want) o[c] = r[c];
+          return o;
+        });
+      }
+      const cols = rows.length ? Object.keys(rows[0]) : (tbl.columns || []).map((c) => c.name);
+      lastResult = { message: `${rows.length} linha(s) retornada(s).`, columns: cols, rows };
+      continue;
+    }
+
+    // UPDATE nome SET c1 = v1, ... [WHERE ...]
+    const updM = stmt.match(/^UPDATE\s+(?:public\.)?([a-zA-Z0-9_]+)\s+SET\s+([\s\S]+?)(?:\s+WHERE\s+([\s\S]+))?$/i);
+    if (updM) {
+      const tName = sanitizeIdent(updM[1]);
+      const setArgs = splitSqlArgs(updM[2]);
+      const whereStr = updM[3]?.trim() || "";
+      const tbl = (await sbFetch(env, `dev_tables?project_id=eq.${project.id}&name=eq.${tName}&limit=1`))[0];
+      if (!tbl) throw new Error(`Tabela '${tName}' não existe.`);
+      const patchObj = {};
+      for (const a of setArgs) {
+        const eq = a.indexOf("=");
+        if (eq > 0) patchObj[sanitizeIdent(a.slice(0, eq))] = parseSqlVal(a.slice(eq + 1));
+      }
+      const rawRows = await sbFetch(env, `dev_rows?table_id=eq.${tbl.id}&limit=500`);
+      let count = 0;
+      for (const r of rawRows) {
+        const flat = { id: r.id, ...r.data, created_at: r.created_at };
+        if (matchWhereClause(flat, whereStr)) {
+          await sbFetch(env, `dev_rows?id=eq.${r.id}`, {
+            method: "PATCH",
+            body: JSON.stringify({ data: { ...r.data, ...patchObj }, updated_at: new Date().toISOString() }),
+          });
+          count++;
+        }
+      }
+      lastResult = { message: `${count} linha(s) atualizada(s) em '${tName}'.`, rows: [], columns: [] };
+      continue;
+    }
+
+    // DELETE FROM nome [WHERE ...]
+    const delM = stmt.match(/^DELETE\s+FROM\s+(?:public\.)?([a-zA-Z0-9_]+)(?:\s+WHERE\s+([\s\S]+))?$/i);
+    if (delM) {
+      const tName = sanitizeIdent(delM[1]);
+      const whereStr = delM[2]?.trim() || "";
+      const tbl = (await sbFetch(env, `dev_tables?project_id=eq.${project.id}&name=eq.${tName}&limit=1`))[0];
+      if (!tbl) throw new Error(`Tabela '${tName}' não existe.`);
+      const rawRows = await sbFetch(env, `dev_rows?table_id=eq.${tbl.id}&limit=500`);
+      let count = 0;
+      for (const r of rawRows) {
+        const flat = { id: r.id, ...r.data, created_at: r.created_at };
+        if (matchWhereClause(flat, whereStr)) {
+          await sbFetch(env, `dev_rows?id=eq.${r.id}`, { method: "DELETE" });
+          count++;
+        }
+      }
+      lastResult = { message: `${count} linha(s) removida(s) de '${tName}'.`, rows: [], columns: [] };
+      continue;
+    }
+
+    throw new Error(`Comando SQL não suportado: ${stmt.slice(0, 60)}...`);
+  }
+  return lastResult;
+}
+
+async function streamTelegramMedia(req, env, tgFileId, fileName, mimeType, downloadFlag) {
+  const tgFilePath = await getCachedTgFilePath(env, tgFileId);
+  const upstreamHeaders = {};
+  const rangeHdr = req.headers.get("range");
+  if (rangeHdr) upstreamHeaders["Range"] = rangeHdr;
+
+  const tgFileRes = await fetch(`https://api.telegram.org/file/bot${env.BOT_TOKEN}/${tgFilePath}`, {
+    headers: upstreamHeaders,
+  });
+  if (!tgFileRes.ok && tgFileRes.status !== 206) {
+    tgFilePathCache.delete(tgFileId);
+    return json({ error: "Erro ao obter mídia no Telegram." }, 502);
+  }
+
+  const headers = new Headers(CORS_HEADERS);
+  headers.set("Content-Type", mimeType || "application/octet-stream");
+  headers.set("Accept-Ranges", "bytes");
+  headers.set("Cache-Control", "public, max-age=600");
+  const contentRange = tgFileRes.headers.get("content-range");
+  const contentLength = tgFileRes.headers.get("content-length");
+  if (contentRange) headers.set("Content-Range", contentRange);
+  if (contentLength) headers.set("Content-Length", contentLength);
+  if (downloadFlag) {
+    headers.set("Content-Disposition", `attachment; filename="${encodeURIComponent(fileName)}"`);
+  }
+  return new Response(tgFileRes.body, { status: tgFileRes.status, headers });
+}
+
+async function uploadToTelegramPool(env, file) {
+  const groups = await sbFetch(env, `storage_groups?kind=eq.storage&status=eq.active&order=items_count.asc&limit=10`);
+  if (!groups.length) throw new Error("Nenhum canal de armazenamento ativo.");
+  const grp = groups[Math.floor(Math.random() * groups.length)];
+
+  const tgForm = new FormData();
+  tgForm.append("chat_id", String(grp.chat_id));
+  const mime = file.type || "";
+  let method = "sendDocument";
+  let field = "document";
+  if (mime.startsWith("image/") && mime !== "image/gif" && file.size <= 10 * 1024 * 1024) {
+    method = "sendPhoto";
+    field = "photo";
+  } else if (mime.startsWith("video/")) {
+    method = "sendVideo";
+    field = "video";
+  } else if (mime.startsWith("audio/")) {
+    method = "sendAudio";
+    field = "audio";
+  }
+  tgForm.append(field, file, file.name);
+
+  const tgRes = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, { method: "POST", body: tgForm });
+  const tgData = await tgRes.json();
+  if (!tgData.ok) throw new Error(tgData.description || "Falha ao enviar para o Telegram.");
+  const resMsg = tgData.result;
+  const mediaObj = resMsg.document || resMsg.video || resMsg.audio || (resMsg.photo ? resMsg.photo[resMsg.photo.length - 1] : null);
+  return {
+    grp,
+    messageId: resMsg.message_id,
+    tgFileId: mediaObj?.file_id ?? null,
+    fileUniqueId: mediaObj?.file_unique_id ?? null,
+    mime,
+  };
+}
+
+// ---------------------------------------------------------------------
+// API Pública de Projetos (/v1/proj/:ref/...) para Sites e Apps
+// ---------------------------------------------------------------------
+async function handlePublicProjectApi(req, env, path) {
+  const m = path.match(/^\/v1\/proj\/(cfp_[a-zA-Z0-9]+)(\/.*)$/);
+  if (!m) return null;
+  const ref = m[1];
+  const sub = m[2];
+
+  const proj = (await sbFetch(env, `dev_projects?project_ref=eq.${ref}&limit=1`))[0];
+  if (!proj) return json({ error: "Projeto não encontrado." }, 404);
+
+  // Storage público (<img src>, <video src>) não exige apikey na URL
+  const pubStorM = sub.match(/^\/storage\/public\/(CF-[A-Z0-9]+)$/);
+  if (req.method === "GET" && pubStorM) {
+    const f = (await sbFetch(env, `dev_storage_files?project_id=eq.${proj.id}&code=eq.${pubStorM[1]}&is_public=eq.true&limit=1`))[0];
+    if (!f || !f.tg_file_id) return json({ error: "Arquivo não encontrado ou privado." }, 404);
+    const url = new URL(req.url);
+    return streamTelegramMedia(req, env, f.tg_file_id, f.name, f.mime_type, url.searchParams.get("download") === "1");
+  }
+
+  // Demais rotas exigem Publishable Key ou Secret Key
+  const apiKey = req.headers.get("apikey") || (req.headers.get("authorization") || "").replace(/^Bearer\s+/i, "").trim();
+  const isSecret = apiKey && apiKey === proj.secret_key;
+  const isPub = apiKey && apiKey === proj.publishable_key;
+  if (!isSecret && !isPub) {
+    return json({ error: "API Key inválida (envie o header apikey: cf_pub_... ou cf_sec_...)." }, 401);
+  }
+
+  // AUTH
+  if (req.method === "POST" && sub === "/auth/signup") {
+    if (!proj.auth_enabled || (!proj.auth_allow_signup && !isSecret)) {
+      return json({ error: "Cadastro desativado neste projeto." }, 403);
+    }
+    const body = await req.json();
+    const email = String(body.email || "").trim().toLowerCase();
+    const password = String(body.password || "");
+    if (!email.includes("@") || password.length < 6) {
+      return json({ error: "Informe um e-mail válido e senha com 6+ caracteres." }, 400);
+    }
+    const pHash = await hashUserPassword(password);
+    const rows = await sbFetch(env, "dev_auth_users", {
+      method: "POST",
+      headers: { Prefer: "return=representation" },
+      body: JSON.stringify({ project_id: proj.id, email, password_hash: pHash, metadata: body.metadata || {} }),
+    });
+    const u = rows[0];
+    const token = await signDevJwt(env, { sub: u.id, email: u.email, proj: proj.project_ref, exp: Math.floor(Date.now() / 1000) + 7 * 86400 });
+    return json({ user: { id: u.id, email: u.email, metadata: u.metadata, created_at: u.created_at }, access_token: token });
+  }
+
+  if (req.method === "POST" && sub === "/auth/login") {
+    if (!proj.auth_enabled) return json({ error: "Auth desativado." }, 403);
+    const body = await req.json();
+    const email = String(body.email || "").trim().toLowerCase();
+    const password = String(body.password || "");
+    const u = (await sbFetch(env, `dev_auth_users?project_id=eq.${proj.id}&email=eq.${encodeURIComponent(email)}&limit=1`))[0];
+    if (!u || !(await verifyUserPassword(password, u.password_hash))) {
+      return json({ error: "E-mail ou senha incorretos." }, 401);
+    }
+    if (u.status !== "active") return json({ error: "Usuário bloqueado." }, 403);
+    const token = await signDevJwt(env, { sub: u.id, email: u.email, proj: proj.project_ref, exp: Math.floor(Date.now() / 1000) + 7 * 86400 });
+    return json({ user: { id: u.id, email: u.email, metadata: u.metadata }, access_token: token });
+  }
+
+  if (req.method === "GET" && sub === "/auth/user") {
+    const userTok = req.headers.get("x-user-token") || "";
+    const payload = await verifyDevJwt(env, userTok);
+    if (!payload || payload.proj !== proj.project_ref) return json({ error: "Token de usuário inválido." }, 401);
+    const u = (await sbFetch(env, `dev_auth_users?id=eq.${payload.sub}&project_id=eq.${proj.id}&limit=1`))[0];
+    if (!u) return json({ error: "Usuário não encontrado." }, 404);
+    return json({ user: { id: u.id, email: u.email, metadata: u.metadata, status: u.status, created_at: u.created_at } });
+  }
+
+  // REST TABLES (/rest/:table)
+  const restM = sub.match(/^\/rest\/([a-zA-Z0-9_]+)$/);
+  if (restM) {
+    const tName = sanitizeIdent(restM[1]);
+    const tbl = (await sbFetch(env, `dev_tables?project_id=eq.${proj.id}&name=eq.${tName}&limit=1`))[0];
+    if (!tbl) return json({ error: `Tabela '${tName}' não encontrada.` }, 404);
+    const url = new URL(req.url);
+
+    if (req.method === "GET") {
+      const limit = Math.min(200, Number(url.searchParams.get("limit") || 100));
+      const rawRows = await sbFetch(env, `dev_rows?table_id=eq.${tbl.id}&order=id.desc&limit=${limit}`);
+      let rows = rawRows.map((r) => ({ id: r.id, ...r.data, created_at: r.created_at }));
+      for (const [k, v] of url.searchParams.entries()) {
+        if (k === "limit" || k === "select" || k === "order") continue;
+        rows = rows.filter((r) => String(r[k]) === String(v));
+      }
+      return json({ data: rows });
+    }
+
+    if (req.method === "POST") {
+      const body = await req.json();
+      const inserted = await sbFetch(env, "dev_rows", {
+        method: "POST",
+        headers: { Prefer: "return=representation" },
+        body: JSON.stringify({ table_id: tbl.id, data: body }),
+      });
+      return json({ data: { id: inserted[0].id, ...inserted[0].data, created_at: inserted[0].created_at } }, 201);
+    }
+
+    if (req.method === "PATCH") {
+      const id = Number(url.searchParams.get("id") || 0);
+      if (!id) return json({ error: "Informe ?id= na URL para atualizar." }, 400);
+      const r = (await sbFetch(env, `dev_rows?id=eq.${id}&table_id=eq.${tbl.id}&limit=1`))[0];
+      if (!r) return json({ error: "Registro não encontrado." }, 404);
+      const body = await req.json();
+      const updated = await sbFetch(env, `dev_rows?id=eq.${id}`, {
+        method: "PATCH",
+        headers: { Prefer: "return=representation" },
+        body: JSON.stringify({ data: { ...r.data, ...body }, updated_at: new Date().toISOString() }),
+      });
+      return json({ data: { id: updated[0].id, ...updated[0].data } });
+    }
+
+    if (req.method === "DELETE") {
+      const id = Number(url.searchParams.get("id") || 0);
+      if (!id) return json({ error: "Informe ?id= na URL para apagar." }, 400);
+      await sbFetch(env, `dev_rows?id=eq.${id}&table_id=eq.${tbl.id}`, { method: "DELETE" });
+      return json({ ok: true });
+    }
+  }
+
+  // STORAGE UPLOAD VIA API
+  if (req.method === "POST" && sub === "/storage/upload") {
+    const form = await req.formData();
+    const file = form.get("file");
+    const bucket = sanitizeFolder(String(form.get("bucket") || "public")) || "public";
+    const isPublic = String(form.get("is_public") ?? "true") !== "false";
+    if (!(file instanceof File)) return json({ error: "Campo file ausente." }, 400);
+    if (file.size > 48 * 1024 * 1024) return json({ error: "Limite por requisição: 48 MB." }, 413);
+    if (Number(proj.used_bytes) + file.size > Number(proj.dedicated_bytes)) {
+      return json({ error: "Armazenamento dedicado do projeto esgotado." }, 400);
+    }
+    const up = await uploadToTelegramPool(env, file);
+    const code = generateFileCode();
+    const inserted = await sbFetch(env, "dev_storage_files", {
+      method: "POST",
+      headers: { Prefer: "return=representation" },
+      body: JSON.stringify({
+        project_id: proj.id,
+        bucket,
+        is_public: isPublic,
+        code,
+        name: file.name.slice(0, 180),
+        mime_type: up.mime || null,
+        size_bytes: file.size,
+        group_id: up.grp.id,
+        message_id: up.messageId,
+        tg_file_id: up.tgFileId,
+      }),
+    });
+    await sbFetch(env, `dev_projects?id=eq.${proj.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ used_bytes: Number(proj.used_bytes) + file.size }),
+    });
+    const baseUrl = new URL(req.url).origin;
+    return json({
+      file: inserted[0],
+      public_url: isPublic ? `${baseUrl}/v1/proj/${proj.project_ref}/storage/public/${code}` : null,
+    }, 201);
+  }
+
+  return json({ error: "Rota de projeto não encontrada." }, 404);
+}
+
+export default {
+  async fetch(req, env, ctx) {
+    if (req.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
+
+    try {
+      const url = new URL(req.url);
+      const path = url.pathname.replace(/^\/(functions\/v1\/)?cefar-api/, "") || "/";
+
+      // 1. Rotas Públicas da API do Desenvolvedor (/v1/proj/:ref/...)
+      if (path.startsWith("/v1/proj/")) {
+        const pubRes = await handlePublicProjectApi(req, env, path);
+        if (pubRes) return pubRes;
+      }
+
+      // 2. Rotas do Mini App (autenticadas via Telegram initData)
+      const botUsername = env.BOT_USERNAME || "cefar_cloud_bot";
+      const adminIds = new Set(
+        (env.ADMIN_IDS || "")
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .map((s) => Number(s)),
+      );
+
+      const initData = req.headers.get("x-telegram-init-data") || url.searchParams.get("initData") || "";
+      const tgUser = await verifyTelegramInitData(env, initData);
+      if (!tgUser) {
+        return json({ error: "Sessão Telegram inválida ou expirada." }, 401);
+      }
+
+      const uid = tgUser.id;
+      const isAdmin = adminIds.has(uid);
+      const users = await sbFetch(env, `users?id=eq.${uid}&limit=1`);
+      const user = users[0];
+      if (!user) return json({ error: "Conta não encontrada. Envie /start no bot." }, 403);
+      if (user.status === "banned") return json({ error: "Conta suspensa." }, 403);
+      if (user.status === "pending" && !isAdmin) {
+        return json({ error: "Conta não verificada. Use /verify no bot primeiro." }, 403);
+      }
+
+      if (req.method === "GET" && path === "/bootstrap") {
+        const [grants, trustEvents, folders, files] = await Promise.all([
+          sbFetch(env, `quota_grants?user_id=eq.${uid}&revoked=eq.false&order=created_at.desc&limit=20`),
+          sbFetch(env, `trust_events?user_id=eq.${uid}&order=created_at.desc&limit=10`),
+          sbFetch(env, `folders?user_id=eq.${uid}&order=name.asc&limit=100`),
+          sbFetch(env, `files?user_id=eq.${uid}&status=eq.ready&folder_id=is.null&order=created_at.desc&limit=200`),
+        ]);
+        return json({ user, is_admin: isAdmin, grants, trust_events: trustEvents, folders, files, bot_username: botUsername });
+      }
+
+      if (req.method === "GET" && path === "/me") {
+        const [grants, trustEvents] = await Promise.all([
+          sbFetch(env, `quota_grants?user_id=eq.${uid}&revoked=eq.false&order=created_at.desc&limit=20`),
+          sbFetch(env, `trust_events?user_id=eq.${uid}&order=created_at.desc&limit=10`),
+        ]);
+        return json({ user, is_admin: isAdmin, grants, trust_events: trustEvents, bot_username: botUsername });
+      }
+
+      if (req.method === "GET" && path === "/files") {
+        const folderId = url.searchParams.get("folder_id");
+        const q = (url.searchParams.get("q") || "").trim();
+        const folders = await sbFetch(env, `folders?user_id=eq.${uid}&order=name.asc&limit=100`);
+
+        let filesQuery = `files?user_id=eq.${uid}&status=eq.ready&order=created_at.desc&limit=200`;
+        if (q) {
+          const clean = encodeURIComponent(`*${q.replace(/[*%]/g, "")}*`);
+          filesQuery += `&name=ilike.${clean}`;
+        } else if (folderId && folderId !== "0") {
+          filesQuery += `&folder_id=eq.${Number(folderId)}`;
+        } else {
+          filesQuery += `&folder_id=is.null`;
+        }
+        const files = await sbFetch(env, filesQuery);
+        return json({ folders, files });
+      }
+
+      if (req.method === "POST" && path === "/folders") {
+        const body = await req.json();
+        const name = sanitizeFolder(String(body.name || ""));
+        if (!name) return json({ error: "Nome inválido (use letras, números, - ou _)." }, 400);
+        const rows = await sbFetch(env, "folders", {
+          method: "POST",
+          headers: { Prefer: "return=representation" },
+          body: JSON.stringify({ user_id: uid, name }),
+        });
+        return json({ folder: rows[0] });
+      }
+
+      const delFolderMatch = path.match(/^\/folders\/(\d+)$/);
+      if (req.method === "DELETE" && delFolderMatch) {
+        const fid = Number(delFolderMatch[1]);
+        const inFolder = await sbFetch(env, `files?user_id=eq.${uid}&folder_id=eq.${fid}&status=eq.ready&limit=1`);
+        if (inFolder.length > 0) return json({ error: "A pasta não está vazia." }, 400);
+        await sbFetch(env, `folders?id=eq.${fid}&user_id=eq.${uid}`, { method: "DELETE" });
+        return json({ ok: true });
+      }
+
+      if (req.method === "POST" && path === "/files/upload") {
+        const form = await req.formData();
+        const file = form.get("file");
+        const folderIdRaw = form.get("folder_id");
+        const folderId = folderIdRaw && String(folderIdRaw) !== "0" ? Number(folderIdRaw) : null;
+        if (!(file instanceof File)) return json({ error: "Arquivo ausente." }, 400);
+        if (file.size > 48 * 1024 * 1024) {
+          return json({ error: "Pelo app web o limite direto é 48 MB; para até 2 GB envie direto no chat do bot." }, 413);
+        }
+
+        const reserved = await sbRpc(env, "reserve_quota", { p_user: uid, p_bytes: file.size });
+        if (!reserved) return json({ error: "Cota insuficiente." }, 400);
+
+        try {
+          const up = await uploadToTelegramPool(env, file);
+          const fingerprint = up.fileUniqueId ? `tg:${up.fileUniqueId}` : null;
+          const code = generateFileCode();
+          const insertedFiles = await sbFetch(env, "files", {
+            method: "POST",
+            headers: { Prefer: "return=representation" },
+            body: JSON.stringify({
+              user_id: uid,
+              folder_id: folderId,
+              name: file.name.slice(0, 180),
+              size_bytes: file.size,
+              mime_type: up.mime || null,
+              chunks_count: 1,
+              status: "ready",
+              code,
+              fingerprint,
+            }),
+          });
+          const fileRow = insertedFiles[0];
+          const insertedChunks = await sbFetch(env, "file_chunks", {
+            method: "POST",
+            headers: { Prefer: "return=representation" },
+            body: JSON.stringify({
+              file_id: fileRow.id,
+              idx: 0,
+              size_bytes: file.size,
+              group_id: up.grp.id,
+              message_id: up.messageId,
+              tg_file_id: up.tgFileId,
+            }),
+          });
+
+          const bkpPromise = (async () => {
+            const bkpGroups = await sbFetch(env, `storage_groups?kind=eq.backup&status=eq.active&limit=5`);
+            if (!bkpGroups.length) return;
+            const bkp = bkpGroups[0];
+            const bRes = await tgCall(env, "copyMessage", { chat_id: bkp.chat_id, from_chat_id: up.grp.chat_id, message_id: up.messageId });
+            await sbFetch(env, "chunk_replicas", {
+              method: "POST",
+              headers: { Prefer: "return=minimal" },
+              body: JSON.stringify({
+                chunk_id: insertedChunks[0].id,
+                group_id: bkp.id,
+                message_id: bRes.message_id,
+                tg_file_id: up.tgFileId,
+                size_bytes: file.size,
+              }),
+            });
+          })().catch(() => {});
+          ctx.waitUntil(bkpPromise);
+
+          await sbRpc(env, "touch_activity", { p_user: uid }).catch(() => {});
+          return json({ file: fileRow });
+        } catch (err) {
+          await sbRpc(env, "release_quota", { p_user: uid, p_bytes: file.size }).catch(() => {});
+          throw err;
+        }
+      }
+
+      const fileMatch = path.match(/^\/files\/(CF-[A-Z0-9]+)(?:\/([a-z-]+))?$/);
+      if (fileMatch) {
+        const code = fileMatch[1];
+        const sub = fileMatch[2] || "";
+        const found = await sbFetch(env, `files?code=eq.${code}&user_id=eq.${uid}&status=eq.ready&limit=1`);
+        if (!found.length) return json({ error: "Arquivo não encontrado." }, 404);
+        const fileRow = found[0];
+
+        if (req.method === "PATCH" && !sub) {
+          const body = await req.json();
+          const patch = {};
+          if (typeof body.name === "string" && body.name.trim()) patch.name = body.name.trim().slice(0, 180);
+          if ("folder_id" in body) patch.folder_id = body.folder_id ? Number(body.folder_id) : null;
+          const updated = await sbFetch(env, `files?id=eq.${fileRow.id}`, {
+            method: "PATCH",
+            headers: { Prefer: "return=representation" },
+            body: JSON.stringify(patch),
+          });
+          return json({ file: updated[0] });
+        }
+
+        if (req.method === "DELETE" && !sub) {
+          await deleteFileEverywhere(env, fileRow);
+          return json({ ok: true });
+        }
+
+        if (req.method === "POST" && sub === "share") {
+          if (user.status !== "active" && !isAdmin) {
+            return json({ error: "Compartilhamento liberado após sair da quarentena." }, 403);
+          }
+          const body = await req.json();
+          let expiresAt = null;
+          if (body.ttl === "24h") expiresAt = new Date(Date.now() + 24 * 3600 * 1000).toISOString();
+          else if (body.ttl === "7d") expiresAt = new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString();
+          const maxUses = Number(body.max_uses) > 0 ? Number(body.max_uses) : null;
+
+          const links = await sbFetch(env, "share_links", {
+            method: "POST",
+            headers: { Prefer: "return=representation" },
+            body: JSON.stringify({ file_id: fileRow.id, owner_id: uid, expires_at: expiresAt, max_uses: maxUses }),
+          });
+          const tok = links[0].token;
+          return json({ token: tok, url: `https://t.me/${botUsername}?start=sh_${tok}` });
+        }
+
+        if (req.method === "POST" && sub === "send-to-chat") {
+          const chunks = await sbFetch(env, `file_chunks?file_id=eq.${fileRow.id}&idx=eq.0&limit=1`);
+          if (!chunks.length) return json({ error: "Chunk não encontrado." }, 404);
+          const grp = await sbFetch(env, `storage_groups?id=eq.${chunks[0].group_id}&limit=1`);
+          await tgCall(env, "copyMessage", { chat_id: uid, from_chat_id: grp[0].chat_id, message_id: chunks[0].message_id });
+          await sbRpc(env, "touch_activity", { p_user: uid }).catch(() => {});
+          return json({ ok: true });
+        }
+
+        if (req.method === "GET" && sub === "content") {
+          if (Number(fileRow.size_bytes) > 20 * 1024 * 1024) {
+            return json({ error: "Arquivo > 20 MB. Use 'Enviar no Chat' para baixar." }, 413);
+          }
+          const chunks = await sbFetch(env, `file_chunks?file_id=eq.${fileRow.id}&idx=eq.0&limit=1`);
+          if (!chunks.length || !chunks[0].tg_file_id) return json({ error: "Mídia indisponível." }, 404);
+          return streamTelegramMedia(req, env, chunks[0].tg_file_id, fileRow.name, fileRow.mime_type, url.searchParams.get("download") === "1");
+        }
+      }
+
+      if (req.method === "POST" && path === "/invite") {
+        if (user.status !== "active" && !isAdmin) return json({ error: "Disponível após quarentena." }, 403);
+        const unused = await sbFetch(env, `invites?owner_id=eq.${uid}&used_by=is.null&limit=50`);
+        if (Number(user.vouches_left) <= 0 || unused.length >= Number(user.vouches_left)) {
+          return json({ error: "Limite de convites atingido." }, 400);
+        }
+        const rows = await sbFetch(env, "invites", {
+          method: "POST",
+          headers: { Prefer: "return=representation" },
+          body: JSON.stringify({ owner_id: uid }),
+        });
+        return json({ url: `https://t.me/${botUsername}?start=inv_${rows[0].code}` });
+      }
+
+      if (req.method === "POST" && path === "/redeem") {
+        const body = await req.json();
+        const code = String(body.code || "").trim().toUpperCase();
+        const promos = await sbFetch(env, `promotions?code=eq.${encodeURIComponent(code)}&mode=eq.code&limit=1`);
+        if (!promos.length) return json({ error: "Código inválido." }, 404);
+        const ok = await sbRpc(env, "redeem_promo", { p_promo: promos[0].id, p_user: uid });
+        if (!ok) return json({ error: "Não foi possível resgatar (já usado, esgotado ou expirado)." }, 400);
+        return json({ ok: true, promo: promos[0] });
+      }
+
+      // =================================================================
+      // MODO DESENVOLVEDOR (Organizações, Projetos, Tabelas, SQL, Auth, Storage)
+      // =================================================================
+      if (path.startsWith("/dev")) {
+        const devQuota = Number(user.dev_quota_bytes || DEFAULT_DEV_QUOTA_BYTES);
+
+        if (req.method === "GET" && path === "/dev/status") {
+          const [orgs, projects] = await Promise.all([
+            sbFetch(env, `dev_organizations?owner_id=eq.${uid}&order=created_at.desc`),
+            sbFetch(env, `dev_projects?owner_id=eq.${uid}&order=created_at.desc`),
+          ]);
+          const dedicatedTotal = projects.reduce((acc, p) => acc + Number(p.dedicated_bytes || 0), 0);
+          return json({
+            dev_enabled: Boolean(user.dev_enabled),
+            dev_quota_bytes: devQuota,
+            dedicated_total_bytes: dedicatedTotal,
+            available_bytes: Math.max(0, devQuota - dedicatedTotal),
+            organizations: orgs,
+            projects,
+          });
+        }
+
+        if (req.method === "POST" && path === "/dev/activate") {
+          await sbFetch(env, `users?id=eq.${uid}`, {
+            method: "PATCH",
+            body: JSON.stringify({ dev_enabled: true }),
+          });
+          return json({ ok: true });
+        }
+
+        if (req.method === "POST" && path === "/dev/orgs") {
+          const body = await req.json();
+          const name = String(body.name || "").trim().slice(0, 60);
+          if (!name) return json({ error: "Nome da organização obrigatório." }, 400);
+          const slug = sanitizeFolder(name) || `org-${Date.now().toString(36)}`;
+          const rows = await sbFetch(env, "dev_organizations", {
+            method: "POST",
+            headers: { Prefer: "return=representation" },
+            body: JSON.stringify({ owner_id: uid, name, slug }),
+          });
+          return json({ organization: rows[0] });
+        }
+
+        if (req.method === "POST" && path === "/dev/projects") {
+          const body = await req.json();
+          const orgId = Number(body.org_id || 0);
+          const name = String(body.name || "").trim().slice(0, 60);
+          const description = String(body.description || "").trim().slice(0, 240) || null;
+          const gb = Number(body.dedicated_gb || 0);
+          if (!orgId || !name) return json({ error: "Organização e nome são obrigatórios." }, 400);
+          if (gb < 10) return json({ error: "O mínimo permitido por projeto é 10 GB." }, 400);
+
+          const dedicatedBytes = Math.round(gb * 1024 * 1024 * 1024);
+          const projects = await sbFetch(env, `dev_projects?owner_id=eq.${uid}&select=dedicated_bytes`);
+          const usedDev = projects.reduce((acc, p) => acc + Number(p.dedicated_bytes || 0), 0);
+          if (usedDev + dedicatedBytes > devQuota) {
+            return json({ error: "Capacidade insuficiente: excede seus GB disponíveis." }, 400);
+          }
+
+          const ref = randToken("cfp_", 12).toLowerCase();
+          const pubKey = randToken("cf_pub_", 28);
+          const secKey = randToken("cf_sec_", 32);
+          const rows = await sbFetch(env, "dev_projects", {
+            method: "POST",
+            headers: { Prefer: "return=representation" },
+            body: JSON.stringify({
+              org_id: orgId,
+              owner_id: uid,
+              project_ref: ref,
+              name,
+              description,
+              dedicated_bytes: dedicatedBytes,
+              publishable_key: pubKey,
+              secret_key: secKey,
+            }),
+          });
+          return json({ project: rows[0] });
+        }
+
+        const devProjM = path.match(/^\/dev\/projects\/(cfp_[a-z0-9]+)(\/.*)?$/);
+        if (devProjM) {
+          const ref = devProjM[1];
+          const sub = devProjM[2] || "";
+          const proj = (await sbFetch(env, `dev_projects?project_ref=eq.${ref}&owner_id=eq.${uid}&limit=1`))[0];
+          if (!proj) return json({ error: "Projeto não encontrado." }, 404);
+
+          if (req.method === "GET" && !sub) {
+            const [tables, authUsers, storageFiles] = await Promise.all([
+              sbFetch(env, `dev_tables?project_id=eq.${proj.id}&order=name.asc`),
+              sbFetch(env, `dev_auth_users?project_id=eq.${proj.id}&select=id,email,status,created_at&order=created_at.desc&limit=100`),
+              sbFetch(env, `dev_storage_files?project_id=eq.${proj.id}&order=created_at.desc&limit=100`),
+            ]);
+            return json({ project: proj, tables, auth_users: authUsers, storage_files: storageFiles });
+          }
+
+          if (req.method === "PATCH" && !sub) {
+            const body = await req.json();
+            const patch = {};
+            if (typeof body.name === "string" && body.name.trim()) patch.name = body.name.trim().slice(0, 60);
+            if ("description" in body) patch.description = String(body.description || "").trim().slice(0, 240) || null;
+            if (typeof body.auth_enabled === "boolean") patch.auth_enabled = body.auth_enabled;
+            if (typeof body.auth_allow_signup === "boolean") patch.auth_allow_signup = body.auth_allow_signup;
+            if (body.rotate_pub) patch.publishable_key = randToken("cf_pub_", 28);
+            if (body.rotate_sec) patch.secret_key = randToken("cf_sec_", 32);
+            if ("dedicated_gb" in body) {
+              const newBytes = Math.round(Number(body.dedicated_gb) * 1024 * 1024 * 1024);
+              if (newBytes < MIN_PROJECT_BYTES) return json({ error: "Mínimo de 10 GB." }, 400);
+              if (newBytes < Number(proj.used_bytes)) return json({ error: "Não pode reduzir abaixo do já usado." }, 400);
+              const others = await sbFetch(env, `dev_projects?owner_id=eq.${uid}&id=neq.${proj.id}&select=dedicated_bytes`);
+              const otherSum = others.reduce((acc, p) => acc + Number(p.dedicated_bytes || 0), 0);
+              if (otherSum + newBytes > devQuota) return json({ error: "Excede seu saldo disponível." }, 400);
+              patch.dedicated_bytes = newBytes;
+            }
+            const updated = await sbFetch(env, `dev_projects?id=eq.${proj.id}`, {
+              method: "PATCH",
+              headers: { Prefer: "return=representation" },
+              body: JSON.stringify(patch),
+            });
+            return json({ project: updated[0] });
+          }
+
+          if (req.method === "DELETE" && !sub) {
+            await sbFetch(env, `dev_projects?id=eq.${proj.id}`, { method: "DELETE" });
+            return json({ ok: true });
+          }
+
+          if (req.method === "POST" && sub === "/sql") {
+            const body = await req.json();
+            const result = await runProjectSql(env, proj, body.sql);
+            return json(result);
+          }
+
+          if (req.method === "POST" && sub === "/tables") {
+            const body = await req.json();
+            const tName = sanitizeIdent(body.name);
+            if (!tName) return json({ error: "Nome de tabela inválido." }, 400);
+            const cols = Array.isArray(body.columns)
+              ? body.columns
+                  .map((c) => ({ name: sanitizeIdent(c.name), type: String(c.type || "text").toLowerCase(), nullable: Boolean(c.nullable ?? true) }))
+                  .filter((c) => c.name)
+              : [];
+            const rows = await sbFetch(env, "dev_tables", {
+              method: "POST",
+              headers: { Prefer: "return=representation" },
+              body: JSON.stringify({ project_id: proj.id, name: tName, columns: cols }),
+            });
+            return json({ table: rows[0] });
+          }
+
+          const tblRowsM = sub.match(/^\/tables\/([a-z0-9_]+)(\/rows(?:\/(\d+))?)?$/);
+          if (tblRowsM) {
+            const tName = sanitizeIdent(tblRowsM[1]);
+            const tbl = (await sbFetch(env, `dev_tables?project_id=eq.${proj.id}&name=eq.${tName}&limit=1`))[0];
+            if (!tbl) return json({ error: "Tabela não encontrada." }, 404);
+
+            if (req.method === "DELETE" && !tblRowsM[2]) {
+              await sbFetch(env, `dev_tables?id=eq.${tbl.id}`, { method: "DELETE" });
+              return json({ ok: true });
+            }
+            if (req.method === "GET" && tblRowsM[2] === "/rows") {
+              const rows = await sbFetch(env, `dev_rows?table_id=eq.${tbl.id}&order=id.desc&limit=100`);
+              return json({ table: tbl, rows });
+            }
+            if (req.method === "POST" && tblRowsM[2] === "/rows") {
+              const body = await req.json();
+              const inserted = await sbFetch(env, "dev_rows", {
+                method: "POST",
+                headers: { Prefer: "return=representation" },
+                body: JSON.stringify({ table_id: tbl.id, data: body.data || {} }),
+              });
+              return json({ row: inserted[0] });
+            }
+            if (req.method === "DELETE" && tblRowsM[3]) {
+              await sbFetch(env, `dev_rows?id=eq.${Number(tblRowsM[3])}&table_id=eq.${tbl.id}`, { method: "DELETE" });
+              return json({ ok: true });
+            }
+          }
+
+          if (req.method === "POST" && sub === "/auth/users") {
+            const body = await req.json();
+            const email = String(body.email || "").trim().toLowerCase();
+            const password = String(body.password || "");
+            if (!email.includes("@") || password.length < 6) return json({ error: "E-mail válido e senha 6+ chars." }, 400);
+            const pHash = await hashUserPassword(password);
+            const rows = await sbFetch(env, "dev_auth_users", {
+              method: "POST",
+              headers: { Prefer: "return=representation" },
+              body: JSON.stringify({ project_id: proj.id, email, password_hash: pHash }),
+            });
+            return json({ user: rows[0] });
+          }
+
+          const authUsrM = sub.match(/^\/auth\/users\/([0-9a-f-]+)$/);
+          if (authUsrM) {
+            const targetUid = authUsrM[1];
+            if (req.method === "PATCH") {
+              const body = await req.json();
+              await sbFetch(env, `dev_auth_users?id=eq.${targetUid}&project_id=eq.${proj.id}`, {
+                method: "PATCH",
+                body: JSON.stringify({ status: body.status === "blocked" ? "blocked" : "active" }),
+              });
+              return json({ ok: true });
+            }
+            if (req.method === "DELETE") {
+              await sbFetch(env, `dev_auth_users?id=eq.${targetUid}&project_id=eq.${proj.id}`, { method: "DELETE" });
+              return json({ ok: true });
+            }
+          }
+
+          if (req.method === "POST" && sub === "/storage/upload") {
+            const form = await req.formData();
+            const file = form.get("file");
+            const bucket = sanitizeFolder(String(form.get("bucket") || "public")) || "public";
+            const isPublic = String(form.get("is_public") ?? "true") !== "false";
+            if (!(file instanceof File)) return json({ error: "Arquivo ausente." }, 400);
+            if (file.size > 48 * 1024 * 1024) return json({ error: "Limite direto: 48 MB." }, 413);
+            if (Number(proj.used_bytes) + file.size > Number(proj.dedicated_bytes)) {
+              return json({ error: "Cota dedicada do projeto esgotada." }, 400);
+            }
+            const up = await uploadToTelegramPool(env, file);
+            const code = generateFileCode();
+            const rows = await sbFetch(env, "dev_storage_files", {
+              method: "POST",
+              headers: { Prefer: "return=representation" },
+              body: JSON.stringify({
+                project_id: proj.id,
+                bucket,
+                is_public: isPublic,
+                code,
+                name: file.name.slice(0, 180),
+                mime_type: up.mime || null,
+                size_bytes: file.size,
+                group_id: up.grp.id,
+                message_id: up.messageId,
+                tg_file_id: up.tgFileId,
+              }),
+            });
+            await sbFetch(env, `dev_projects?id=eq.${proj.id}`, {
+              method: "PATCH",
+              body: JSON.stringify({ used_bytes: Number(proj.used_bytes) + file.size }),
+            });
+            return json({ file: rows[0] });
+          }
+
+          const storDelM = sub.match(/^\/storage\/files\/(\d+)$/);
+          if (req.method === "DELETE" && storDelM) {
+            const sf = (await sbFetch(env, `dev_storage_files?id=eq.${Number(storDelM[1])}&project_id=eq.${proj.id}&limit=1`))[0];
+            if (!sf) return json({ error: "Arquivo não encontrado." }, 404);
+            if (sf.group_id && sf.message_id) {
+              const g = (await sbFetch(env, `storage_groups?id=eq.${sf.group_id}&limit=1`))[0];
+              if (g) await tgCall(env, "deleteMessage", { chat_id: g.chat_id, message_id: sf.message_id }).catch(() => {});
+            }
+            await sbFetch(env, `dev_storage_files?id=eq.${sf.id}`, { method: "DELETE" });
+            await sbFetch(env, `dev_projects?id=eq.${proj.id}`, {
+              method: "PATCH",
+              body: JSON.stringify({ used_bytes: Math.max(0, Number(proj.used_bytes) - Number(sf.size_bytes)) }),
+            });
+            return json({ ok: true });
+          }
+        }
+      }
+
+      // =================================================================
+      // ADMIN ENDPOINTS
+      // =================================================================
+      if (path.startsWith("/admin")) {
+        if (!isAdmin) return json({ error: "Acesso restrito." }, 403);
+
+        if (req.method === "GET" && path === "/admin/overview") {
+          const [totals, daily, groups, reports, promos, settings, pendingUsers] = await Promise.all([
+            sbRpc(env, "platform_totals"),
+            sbRpc(env, "daily_summary"),
+            sbFetch(env, "storage_groups?status=neq.removed&order=number.asc&limit=100"),
+            sbFetch(env, "reports?status=eq.open&order=created_at.desc&limit=50"),
+            sbFetch(env, "promotions?order=created_at.desc&limit=20"),
+            sbFetch(env, "settings?key=neq.tg_session&order=key.asc&limit=100"),
+            sbFetch(env, "users?status=eq.pending&order=created_at.desc&limit=30"),
+          ]);
+          return json({
+            totals: totals[0] ?? {},
+            daily: daily[0] ?? {},
+            groups,
+            reports,
+            promotions: promos,
+            settings,
+            pending_users: pendingUsers,
+          });
+        }
+
+        const admGrp = path.match(/^\/admin\/groups\/(\d+)\/action$/);
+        if (req.method === "POST" && admGrp) {
+          const gid = Number(admGrp[1]);
+          const body = await req.json();
+          const grp = (await sbFetch(env, `storage_groups?id=eq.${gid}&limit=1`))[0];
+          if (!grp) return json({ error: "Grupo não encontrado." }, 404);
+          if (body.action === "toggle") {
+            const st = grp.status === "active" ? "paused" : "active";
+            await sbFetch(env, `storage_groups?id=eq.${gid}`, { method: "PATCH", body: JSON.stringify({ status: st, fail_count: 0 }) });
+            await audit(env, uid, "group_status", String(gid), { status: st });
+          } else if (body.action === "swap") {
+            const kd = grp.kind === "storage" ? "backup" : "storage";
+            await sbFetch(env, `storage_groups?id=eq.${gid}`, { method: "PATCH", body: JSON.stringify({ kind: kd }) });
+            await audit(env, uid, "group_swap", String(gid), { kind: kd });
+          } else if (body.action === "health") {
+            await tgCall(env, "getChat", { chat_id: grp.chat_id });
+            await sbFetch(env, `storage_groups?id=eq.${gid}`, {
+              method: "PATCH",
+              body: JSON.stringify({ status: "active", fail_count: 0, last_check_at: new Date().toISOString() }),
+            });
+          }
+          return json({ ok: true });
+        }
+
+        if (req.method === "GET" && path === "/admin/users/search") {
+          const q = (url.searchParams.get("q") || "").trim().replace(/^@/, "");
+          if (!q) return json({ users: [] });
+          const query = /^\d+$/.test(q) ? `users?id=eq.${q}&limit=10` : `users?username=ilike.*${encodeURIComponent(q)}*&limit=15`;
+          const rows = await sbFetch(env, query);
+          return json({ users: rows });
+        }
+
+        const admUsr = path.match(/^\/admin\/users\/(\d+)\/action$/);
+        if (req.method === "POST" && admUsr) {
+          const targetId = Number(admUsr[1]);
+          const body = await req.json();
+          if (body.action === "grant_gb") {
+            const bytes = Math.round(Number(body.gb) * 1024 * 1024 * 1024);
+            if (bytes <= 0) return json({ error: "Valor inválido." }, 400);
+            const days = Number(body.days || 0);
+            const exp = days > 0 ? new Date(Date.now() + days * 86400 * 1000).toISOString() : null;
+            await sbFetch(env, "quota_grants", {
+              method: "POST",
+              body: JSON.stringify({ user_id: targetId, bytes, source: "admin", note: body.note || "Bônus admin", granted_by: uid, expires_at: exp }),
+            });
+            await sbRpc(env, "recalc_quota", { p_user: targetId });
+            await audit(env, uid, "grant_gb", String(targetId), { bytes, days });
+          } else if (body.action === "verify") {
+            const st = body.status === "active" ? "active" : "quarantine";
+            await sbFetch(env, `users?id=eq.${targetId}`, {
+              method: "PATCH",
+              body: JSON.stringify({ status: st, verified_at: new Date().toISOString(), vouches_left: st === "active" ? 3 : 0 }),
+            });
+            await sbRpc(env, "recalc_quota", { p_user: targetId });
+            await audit(env, uid, "manual_verify", String(targetId), { status: st });
+          } else if (body.action === "release") {
+            await sbFetch(env, `users?id=eq.${targetId}`, { method: "PATCH", body: JSON.stringify({ status: "active", vouches_left: 3 }) });
+            await audit(env, uid, "release_quarantine", String(targetId));
+          } else if (body.action === "ban") {
+            await sbFetch(env, `users?id=eq.${targetId}`, {
+              method: "PATCH",
+              body: JSON.stringify({ status: "banned", ban_reason: body.reason || "Violação", banned_at: new Date().toISOString() }),
+            });
+            await sbFetch(env, `share_links?owner_id=eq.${targetId}`, { method: "PATCH", body: JSON.stringify({ blocked: true, reason: "Conta banida" }) });
+            await audit(env, uid, "ban_user", String(targetId), { reason: body.reason });
+          } else if (body.action === "unban") {
+            await sbFetch(env, `users?id=eq.${targetId}`, { method: "PATCH", body: JSON.stringify({ status: "active", ban_reason: null, banned_at: null }) });
+            await audit(env, uid, "unban_user", String(targetId));
+          }
+          return json({ ok: true });
+        }
+
+        const admRep = path.match(/^\/admin\/reports\/(\d+)\/action$/);
+        if (req.method === "POST" && admRep) {
+          const rid = Number(admRep[1]);
+          const body = await req.json();
+          const rep = (await sbFetch(env, `reports?id=eq.${rid}&limit=1`))[0];
+          if (!rep) return json({ error: "Caso não encontrado." }, 404);
+          if (body.action === "remove" && rep.file_id) {
+            const f = (await sbFetch(env, `files?id=eq.${rep.file_id}&limit=1`))[0];
+            if (f) await deleteFileEverywhere(env, f, uid, true, rep.reason);
+            await sbFetch(env, `reports?id=eq.${rid}`, {
+              method: "PATCH",
+              body: JSON.stringify({ status: "removed", resolved_by: uid, resolved_at: new Date().toISOString() }),
+            });
+          } else if (body.action === "ban" && rep.target_user_id) {
+            await sbFetch(env, `users?id=eq.${rep.target_user_id}`, {
+              method: "PATCH",
+              body: JSON.stringify({ status: "banned", ban_reason: `Caso #D-${rid}`, banned_at: new Date().toISOString() }),
+            });
+            await sbFetch(env, `reports?id=eq.${rid}`, {
+              method: "PATCH",
+              body: JSON.stringify({ status: "banned", resolved_by: uid, resolved_at: new Date().toISOString() }),
+            });
+          } else if (body.action === "ignore") {
+            if (rep.share_token) {
+              await sbFetch(env, `share_links?token=eq.${rep.share_token}`, { method: "PATCH", body: JSON.stringify({ blocked: false, reason: null }) });
+            }
+            await sbFetch(env, `reports?id=eq.${rid}`, {
+              method: "PATCH",
+              body: JSON.stringify({ status: "ignored", resolved_by: uid, resolved_at: new Date().toISOString() }),
+            });
+          }
+          await audit(env, uid, `report_${body.action}`, `#D-${rid}`);
+          return json({ ok: true });
+        }
+
+        if (req.method === "POST" && path === "/admin/promotions") {
+          const body = await req.json();
+          if (body.action === "close") {
+            await sbFetch(env, `promotions?id=eq.${Number(body.id)}`, { method: "PATCH", body: JSON.stringify({ active: false }) });
+            return json({ ok: true });
+          }
+          const bytes = Math.round(Number(body.gb) * 1024 * 1024 * 1024);
+          const rows = await sbFetch(env, "promotions", {
+            method: "POST",
+            headers: { Prefer: "return=representation" },
+            body: JSON.stringify({
+              name: String(body.name || "Promoção"),
+              bytes,
+              audience: body.audience === "new" ? "new" : "all",
+              mode: body.mode === "auto" ? "auto" : "code",
+              code: body.mode === "code" ? String(body.code || "").trim().toUpperCase() : null,
+              bonus_days: Number(body.bonus_days) > 0 ? Number(body.bonus_days) : null,
+              max_uses: Number(body.max_uses) > 0 ? Number(body.max_uses) : null,
+              active: true,
+              created_by: uid,
+            }),
+          });
+          await audit(env, uid, "promo_create", String(rows[0].id));
+          return json({ promotion: rows[0] });
+        }
+
+        if (req.method === "POST" && path === "/admin/settings") {
+          const body = await req.json();
+          const key = String(body.key || "");
+          if (!key || key === "tg_session") return json({ error: "Chave protegida." }, 400);
+          await sbFetch(env, "settings?on_conflict=key", {
+            method: "POST",
+            headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
+            body: JSON.stringify({ key, value: String(body.value ?? "") }),
+          });
+          await audit(env, uid, "setting_update", key, { value: body.value });
+          return json({ ok: true });
+        }
+
+        if (req.method === "POST" && path === "/admin/global-search") {
+          const body = await req.json();
+          const nowMs = Date.now();
+          const sess = globalSearchFailures.get(uid) ?? { fails: 0, lockedUntil: 0 };
+          if (sess.lockedUntil > nowMs) {
+            return json({ error: "Busca Global bloqueada por 15 minutos após 3 erros." }, 429);
+          }
+          if (!env.ADMIN_SEARCH_SECRET || !(await constantTimeEqual(body.password, env.ADMIN_SEARCH_SECRET))) {
+            sess.fails += 1;
+            if (sess.fails >= 3) {
+              sess.lockedUntil = nowMs + 15 * 60 * 1000;
+              sess.fails = 0;
+            }
+            globalSearchFailures.set(uid, sess);
+            await audit(env, uid, "global_search_auth_fail");
+            return json({ error: "Senha incorreta." }, 403);
+          }
+          sess.fails = 0;
+          globalSearchFailures.set(uid, sess);
+
+          const term = String(body.term || "").trim();
+          await audit(env, uid, "global_search", term);
+          if (term.toUpperCase().startsWith("CF-")) {
+            const files = await sbFetch(env, `files?code=eq.${encodeURIComponent(term.toUpperCase())}&limit=1`);
+            return json({ kind: "file", file: files[0] ?? null });
+          }
+          let targetUser = null;
+          if (/^\d+$/.test(term.replace(/\D/g, ""))) {
+            const digits = term.replace(/\D/g, "");
+            const byId = await sbFetch(env, `users?id=eq.${digits}&limit=1`);
+            if (byId.length) targetUser = byId[0];
+            else if (env.PHONE_SALT) {
+              const pHash = toHex(await hmacSha256Bytes(new TextEncoder().encode(env.PHONE_SALT), digits));
+              const byPhone = await sbFetch(env, `users?phone_hash=eq.${pHash}&limit=1`);
+              if (byPhone.length) targetUser = byPhone[0];
+            }
+          } else {
+            const byName = await sbFetch(env, `users?username=ilike.${encodeURIComponent(term.replace(/^@/, ""))}&limit=1`);
+            if (byName.length) targetUser = byName[0];
+          }
+          if (!targetUser) return json({ kind: "none" });
+          const files = await sbFetch(env, `files?user_id=eq.${targetUser.id}&order=created_at.desc&limit=30`);
+          return json({ kind: "user", user: targetUser, files });
+        }
+      }
+
+      return json({ error: "Rota não encontrada." }, 404);
+    } catch (err) {
+      return json({ error: err instanceof Error ? err.message : "Erro interno" }, 500);
+    }
+  },
+};

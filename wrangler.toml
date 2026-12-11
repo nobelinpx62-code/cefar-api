@@ -1,0 +1,8 @@
+name = "cefar-api"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+[vars]
+SUPABASE_URL = "https://yrrpvrhvhmboxfmoiegg.supabase.co"
+ADMIN_IDS = "8512291500"
+BOT_USERNAME = "cefar_cloud_bot"
